@@ -1,39 +1,83 @@
-
 name: Update fund data
-
 on:
   workflow_dispatch:
-
+  schedule:
+    - cron: '0 1 * * *'
+    - cron: '30 10 * * *'
 permissions:
   contents: read
   id-token: write
-
+concurrency:
+  group: fund-data-update
+  cancel-in-progress: false
 jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Authenticate Google Cloud
-        uses: google-github-actions/auth@v3
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v3
         with:
           project_id: fund-watch-b09d6
           workload_identity_provider: projects/580935165238/locations/global/workloadIdentityPools/github-pool/providers/github-provider
           service_account: fund-watch-updater@fund-watch-b09d6.iam.gserviceaccount.com
-
-      - name: Setup Google Cloud
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: Test Firestore connection
-        shell: bash
+      - name: Install Firestore client
+        run: python -m pip install 'google-cloud-firestore==2.34.1'
+      - name: Update five funds from TDCC
         run: |
-          set -euo pipefail
-          TOKEN="$(gcloud auth print-access-token)"
-          curl --fail --silent --show-error \
-            -H "Authorization: Bearer ${TOKEN}" \
-            "https://firestore.googleapis.com/v1/projects/fund-watch-b09d6/databases/(default)/documents/funds/FD17N" \
-            -o /dev/null
-          echo "Firestore connection successful."
+          python - <<'PYCODE'
+          import csv, io, math, datetime, urllib.request, sys
+          from zoneinfo import ZoneInfo
+          FUNDS = {'FD17N':'LU0064963852','ML05N':'LU0055631609','ML07N':'LU0122376428','K10N':'LU0109394709','K30N':'LU0109392836'}
+          URL = 'https://opendata.tdcc.com.tw/getOD.ashx?id=3-4'
+          SOURCE = '臺灣集中保管結算所（境外基金淨值開放資料）'
+          def parse(raw):
+              reader = csv.DictReader(io.StringIO(raw.decode('utf-8-sig')))
+              if not {'ISINCODE','計價幣別','日期','基金淨值(金額)'} <= set(reader.fieldnames or []):
+                  raise ValueError('Unexpected CSV headers')
+              result = {k:{} for k in FUNDS}; reverse = {v:k for k,v in FUNDS.items()}
+              today = datetime.datetime.now(ZoneInfo('Asia/Taipei')).date()
+              for row in reader:
+                  key = reverse.get(row['ISINCODE'].strip())
+                  if not key or row['計價幣別'].strip() != 'USD': continue
+                  day = datetime.datetime.strptime(row['日期'].strip(), '%Y%m%d').date()
+                  nav = float(row['基金淨值(金額)'])
+                  if day > today or not math.isfinite(nav) or nav <= 0: raise ValueError('Invalid quote: '+key)
+                  d = day.isoformat()
+                  if d in result[key] and result[key][d] != nav: raise ValueError('Conflicting quote: '+key)
+                  result[key][d] = nav
+              if any(not v for v in result.values()): raise ValueError('Missing fund data; no writes')
+              return result
+          
+          def main():
+              if len(sys.argv)>1:
+                  data = parse(open(sys.argv[1],'rb').read())
+                  for k,v in data.items(): print(k,max(v),v[max(v)],len(v))
+                  return
+              with urllib.request.urlopen(URL, timeout=60) as response:
+                  data = parse(response.read(30_000_000))
+              from google.cloud import firestore
+              db = firestore.Client(project='fund-watch-b09d6')
+              refs = {k:db.collection('funds').document(k) for k in FUNDS}
+              @firestore.transactional
+              def update(tx):
+                  docs = {k:r.get(transaction=tx) for k,r in refs.items()}
+                  patches = {}
+                  for k,s in docs.items():
+                      if not s.exists: raise ValueError('Missing document: '+k)
+                      f=s.to_dict()
+                      if f.get('currency') not in (None,'','USD') or f.get('isin') not in (None,'',FUNDS[k]): raise ValueError('Fund identity mismatch: '+k)
+                      h={x['date']:x['nav'] for x in f.get('history',[]) if isinstance(x.get('nav'),(int,float)) and math.isfinite(x['nav']) and x['nav']>0}
+                      if f.get('navDate') and isinstance(f.get('nav'),(int,float)): h[f['navDate']]=f['nav']
+                      h.update(data[k]); dates=sorted(h); last=dates[-1]
+                      patch={'history':[{'date':d,'nav':h[d]} for d in dates], 'isin':FUNDS[k], 'currency':'USD','quoteUpdatedAt':firestore.SERVER_TIMESTAMP}
+                      if last in data[k]:
+                          daily=None
+                          if len(dates)>1 and (datetime.date.fromisoformat(last)-datetime.date.fromisoformat(dates[-2])).days==1: daily=(h[last]/h[dates[-2]]-1)*100
+                          patch.update(nav=h[last],navDate=last,source=SOURCE,performance={'daily':daily})
+                      patches[k]=patch
+                  for k,patch in patches.items(): tx.update(refs[k],patch)
+              update(db.transaction())
+              print('All five funds committed successfully.')
+          if __name__=='__main__': main()
+          PYCODE
