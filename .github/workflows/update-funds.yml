@@ -23,7 +23,7 @@ jobs:
           service_account: fund-watch-updater@fund-watch-b09d6.iam.gserviceaccount.com
       - name: Install Firestore client
         run: python -m pip install 'google-cloud-firestore==2.34.1'
-      - name: Update five funds from TDCC
+      - name: Update NAV and dividends from TDCC
         run: |
           python - <<'PYCODE'
           import csv, io, math, datetime, urllib.request, sys
@@ -73,6 +73,10 @@ jobs:
           def main():
               if len(sys.argv)>1:
                   data = parse(open(sys.argv[1],'rb').read())
+                  if len(sys.argv)>2:
+                      ds, day = parse_dividends(open(sys.argv[2],'rb').read())
+                      print('Dividend source date:',day,'counts:',{k:len(v) for k,v in ds.items()})
+                      print('FD17N:',ds['FD17N'])
                   for k,v in data.items(): print(k,max(v),v[max(v)],len(v))
                   return
               with urllib.request.urlopen(URL, timeout=60) as response:
@@ -110,7 +114,7 @@ jobs:
                       patches[k]=patch
                   for k,patch in patches.items(): tx.update(refs[k],patch)
               update(db.transaction())
-              print('All five funds committed successfully.')
+              print('All five funds committed successfully (NAV + dividend workflow v2).')
               if divs is None: raise RuntimeError('NAV updated; dividend sync failed; previous records preserved')
               print('Dividend source date:', divdate, 'counts:', {k:len(v) for k,v in divs.items()})
           if __name__=='__main__': main()
