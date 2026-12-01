@@ -1,0 +1,39 @@
+
+name: Update fund data
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: fund-watch-b09d6
+          workload_identity_provider: projects/580935165238/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account: fund-watch-updater@fund-watch-b09d6.iam.gserviceaccount.com
+
+      - name: Setup Google Cloud
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Test Firestore connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOKEN="$(gcloud auth print-access-token)"
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer ${TOKEN}" \
+            "https://firestore.googleapis.com/v1/projects/fund-watch-b09d6/databases/(default)/documents/funds/FD17N" \
+            -o /dev/null
+          echo "Firestore connection successful."
