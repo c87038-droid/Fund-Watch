@@ -49,6 +49,27 @@ jobs:
               if any(not v for v in result.values()): raise ValueError('Missing fund data; no writes')
               return result
           
+          def parse_dividends(raw):
+              reader = csv.DictReader(io.StringIO(raw.decode('utf-8-sig')))
+              required = {'資料日期','基金代碼','基金幣別','配息基準日','除息日','單位數','配息發放日','配息頻率'}
+              if not required <= set(reader.fieldnames or []): raise ValueError('Unexpected dividend headers')
+              result = {k:{} for k in FUNDS}; reverse = {v:k for k,v in FUNDS.items()}
+              def date(v): return datetime.datetime.strptime(v.strip(), '%Y%m%d').date().isoformat()
+              count=0; dates=set()
+              for row in reader:
+                  count+=1; dates.add(date(row['資料日期']))
+                  k=reverse.get(row['基金代碼'].strip())
+                  if not k: continue
+                  if row['基金幣別'].strip() not in ('美元','USD'): raise ValueError('Dividend currency mismatch')
+                  amount=float(row['單位數'])
+                  if not math.isfinite(amount) or amount<0: raise ValueError('Invalid dividend amount')
+                  d={'date':date(row['除息日']), 'amount':amount,'currency':'USD','recordDate':date(row['配息基準日']), 'paymentDate':date(row['配息發放日']), 'frequency':row['配息頻率'], 'source':'臺灣集中保管結算所（境外基金配息資訊）'}
+                  key=d['date']
+                  if key in result[k] and result[k][key]!=d: raise ValueError('Conflicting dividend record')
+                  result[k][key]=d
+              if count<100 or len(dates)!=1: raise ValueError('Incomplete or inconsistent dividend feed')
+              return result, max(dates)
+
           def main():
               if len(sys.argv)>1:
                   data = parse(open(sys.argv[1],'rb').read())
@@ -56,6 +77,12 @@ jobs:
                   return
               with urllib.request.urlopen(URL, timeout=60) as response:
                   data = parse(response.read(30_000_000))
+              try:
+                  with urllib.request.urlopen('https://opendata.tdcc.com.tw/getOD.ashx?id=3-5', timeout=60) as response:
+                      divs, divdate = parse_dividends(response.read(30_000_000))
+              except Exception as exc:
+                  print('Dividend download/parse failed; preserving previous dividends:', type(exc).__name__)
+                  divs, divdate = None, None
               from google.cloud import firestore
               db = firestore.Client(project='fund-watch-b09d6')
               refs = {k:db.collection('funds').document(k) for k in FUNDS}
@@ -74,10 +101,17 @@ jobs:
                       if last in data[k]:
                           daily=None
                           if len(dates)>1 and (datetime.date.fromisoformat(last)-datetime.date.fromisoformat(dates[-2])).days==1: daily=(h[last]/h[dates[-2]]-1)*100
-                          patch.update(nav=h[last],navDate=last,source=SOURCE,performance={'daily':daily})
+                          patch.update(nav=h[last],navDate=last,source=SOURCE)
+                          patch['performance.daily']=daily
+                      if divs is not None and divdate >= (f.get('dividendDataDate') or ''):
+                          old = {x['date']:x for x in f.get('dividends',[]) if isinstance(x,dict) and isinstance(x.get('date'),str)}
+                          old.update(divs[k])
+                          patch.update(dividends=[old[d] for d in sorted(old,reverse=True)], dividendDataDate=divdate, dividendSource='臺灣集中保管結算所（境外基金配息資訊）')
                       patches[k]=patch
                   for k,patch in patches.items(): tx.update(refs[k],patch)
               update(db.transaction())
               print('All five funds committed successfully.')
+              if divs is None: raise RuntimeError('NAV updated; dividend sync failed; previous records preserved')
+              print('Dividend source date:', divdate, 'counts:', {k:len(v) for k,v in divs.items()})
           if __name__=='__main__': main()
           PYCODE
