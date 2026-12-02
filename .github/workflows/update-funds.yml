@@ -131,19 +131,31 @@ jobs:
           with urllib.request.urlopen(req,timeout=30) as res:
               raw=res.read(2_000_000)
           soup=BeautifulSoup(raw,'html.parser')
-          matches=[]
-          for row in soup.select('tr'):
-              cell=row.select_one('.currency')
-              if not cell or not re.search(r'\(USD\)',cell.get_text(' ',strip=True)): continue
-              # Read the two explicitly labelled desktop spot-rate cells.
-              spots=row.select('td.rate-content-sight')
-              if len(spots)!=2: raise ValueError('Unexpected USD spot columns')
-              matches.append(tuple(float(c.get_text(strip=True)) for c in spots))
-          if len(matches)!=1: raise ValueError('USD row missing or ambiguous')
-          buy,sell=matches[0]
-          if not (math.isfinite(buy) and math.isfinite(sell) and 10<buy<=sell<100): raise ValueError('Invalid spot quote')
+          def parse_usd(soup):
+              matches=set()
+              for row in soup.select('tr'):
+                  cells=row.find_all('td',recursive=False)
+                  if not cells: continue
+                  # Currency labels may appear twice for desktop and mobile.
+                  labels=' '.join(c.get_text(' ',strip=True) for c in cells[:2])
+                  if not re.search(r'(?<![A-Za-z])USD(?![A-Za-z])',labels,re.I): continue
+                  spots=row.select('td.rate-content-sight')
+                  if len(spots)==2 or len(spots)==4:
+                      values=[float(c.get_text(strip=True).replace(',','')) for c in spots]
+                      if len(values)==4 and values[:2]!=values[2:]:
+                          raise ValueError('Conflicting desktop/mobile USD spot rates')
+                      matches.add(tuple(values[:2]))
+                  else:
+                      raise ValueError('Unexpected USD spot columns: '+str(len(spots)))
+              if len(matches)!=1:
+                  raise ValueError('USD spot quote missing or conflicting: '+str(len(matches)))
+              buy,sell=next(iter(matches))
+              if not (math.isfinite(buy) and math.isfinite(sell) and 10<buy<=sell<100):
+                  raise ValueError('Invalid spot quote')
+              return buy,sell
+          buy,sell=parse_usd(soup)
           text=soup.get_text(' ',strip=True)
-          m=re.search(r'(?:牌價最新掛牌時間|Quoted Date)\s*[:：]\s*(\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2})',text)
+          m=re.search(r'(?:牌價最新掛牌時間|Quoted Date)\s*[:：]?\s*(\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2})',text)
           if not m: raise ValueError('Quote timestamp missing; previous data preserved')
           dt=datetime.datetime.strptime(m.group(1),'%Y/%m/%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Taipei'))
           if dt>datetime.datetime.now(ZoneInfo('Asia/Taipei'))+datetime.timedelta(minutes=5): raise ValueError('Invalid timestamp')
