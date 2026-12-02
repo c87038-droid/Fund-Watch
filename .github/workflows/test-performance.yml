@@ -1,0 +1,64 @@
+
+name: Test fund performance source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Test performance website
+        run: |
+          python - <<'PYCODE'
+          import urllib.request
+          import re
+
+          url = "https://invest2.hontai.com.tw/w/wq/wqhontai.djhtm?pid=vaj"
+          codes = ["FD17N", "ML05N", "ML07N", "K10N", "K30N"]
+
+          print("Testing performance source...")
+
+          try:
+              with urllib.request.urlopen(url, timeout=45) as response:
+                  raw = response.read(5000000)
+                  print("HTTP status:", response.status)
+                  print("Downloaded bytes:", len(raw))
+
+              for encoding in ["utf-8", "cp950", "big5"]:
+                  try:
+                      html = raw.decode(encoding)
+                      print("Encoding:", encoding)
+                      break
+                  except UnicodeDecodeError:
+                      continue
+              else:
+                  raise ValueError("Unknown encoding")
+
+              print("Page title:", re.findall(
+                  r"<title[^>]*>(.*?)</title>",
+                  html, re.I | re.S
+              ))
+
+              found = 0
+              for code in codes:
+                  exists = code in html
+                  print(code, "FOUND" if exists else "NOT FOUND")
+                  found += int(exists)
+
+              print("Matched funds:", found, "/ 5")
+
+              if found != 5:
+                  raise ValueError("Fund data incomplete")
+
+              print("Performance source test successful.")
+
+          except Exception as e:
+              print("TEST FAILED:", str(e))
+              raise
+          PYCODE
