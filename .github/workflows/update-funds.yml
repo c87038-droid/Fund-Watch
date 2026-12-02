@@ -22,7 +22,7 @@ jobs:
           workload_identity_provider: projects/580935165238/locations/global/workloadIdentityPools/github-pool/providers/github-provider
           service_account: fund-watch-updater@fund-watch-b09d6.iam.gserviceaccount.com
       - name: Install Firestore client
-        run: python -m pip install 'google-cloud-firestore==2.34.1'
+        run: python -m pip install 'google-cloud-firestore==2.34.1' 'beautifulsoup4==4.13.4'
       - name: Update NAV and dividends from TDCC
         run: |
           python - <<'PYCODE'
@@ -118,4 +118,43 @@ jobs:
               if divs is None: raise RuntimeError('NAV updated; dividend sync failed; previous records preserved')
               print('Dividend source date:', divdate, 'counts:', {k:len(v) for k,v in divs.items()})
           if __name__=='__main__': main()
+          PYCODE
+      - name: Sync BOT USD spot exchange rate
+        run: |
+          python - <<'PYCODE'
+          import urllib.request, re, datetime, math
+          from zoneinfo import ZoneInfo
+          from bs4 import BeautifulSoup
+          from google.cloud import firestore
+          url='https://rate.bot.com.tw/xrt?Lang=zh-TW'
+          req=urllib.request.Request(url,headers={'Accept-Language':'zh-TW','User-Agent':'Fund-Watch/1.0'})
+          with urllib.request.urlopen(req,timeout=30) as res:
+              raw=res.read(2_000_000)
+          soup=BeautifulSoup(raw,'html.parser')
+          matches=[]
+          for row in soup.select('tr'):
+              cell=row.select_one('.currency')
+              if not cell or not re.search(r'\(USD\)',cell.get_text(' ',strip=True)): continue
+              # Read the two explicitly labelled desktop spot-rate cells.
+              spots=row.select('td.rate-content-sight')
+              if len(spots)!=2: raise ValueError('Unexpected USD spot columns')
+              matches.append(tuple(float(c.get_text(strip=True)) for c in spots))
+          if len(matches)!=1: raise ValueError('USD row missing or ambiguous')
+          buy,sell=matches[0]
+          if not (math.isfinite(buy) and math.isfinite(sell) and 10<buy<=sell<100): raise ValueError('Invalid spot quote')
+          text=soup.get_text(' ',strip=True)
+          m=re.search(r'(?:牌價最新掛牌時間|Quoted Date)\s*[:：]\s*(\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2})',text)
+          if not m: raise ValueError('Quote timestamp missing; previous data preserved')
+          dt=datetime.datetime.strptime(m.group(1),'%Y/%m/%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Taipei'))
+          if dt>datetime.datetime.now(ZoneInfo('Asia/Taipei'))+datetime.timedelta(minutes=5): raise ValueError('Invalid timestamp')
+          stamp=dt.strftime('%Y-%m-%d %H:%M')
+          db=firestore.Client(project='fund-watch-b09d6')
+          ref=db.collection('settings').document('usdTwd')
+          @firestore.transactional
+          def save(tx):
+              prev=ref.get(transaction=tx).to_dict() or {}
+              if stamp < (prev.get('quotedAt') or ''): raise ValueError('Older quote; previous data preserved')
+              tx.set(ref,{'buy':buy,'sell':sell,'quotedAt':stamp,'source':url,'fetchedAt':firestore.SERVER_TIMESTAMP},merge=True)
+          save(db.transaction())
+          print('BOT USD spot rate saved:',stamp,buy,sell)
           PYCODE
