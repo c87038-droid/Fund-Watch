@@ -119,54 +119,63 @@ jobs:
               print('Dividend source date:', divdate, 'counts:', {k:len(v) for k,v in divs.items()})
           if __name__=='__main__': main()
           PYCODE
-      - name: Sync BOT USD spot exchange rate
+      - name: Sync BOT USD spot exchange rate (text feed)
+        if: ${{ !cancelled() }}
         run: |
           python - <<'PYCODE'
           import urllib.request, re, datetime, math
           from zoneinfo import ZoneInfo
-          from bs4 import BeautifulSoup
-          from google.cloud import firestore
-          url='https://rate.bot.com.tw/xrt?Lang=zh-TW'
-          req=urllib.request.Request(url,headers={'Accept-Language':'zh-TW','User-Agent':'Fund-Watch/1.0'})
-          with urllib.request.urlopen(req,timeout=30) as res:
-              raw=res.read(2_000_000)
-          soup=BeautifulSoup(raw,'html.parser')
-          def parse_usd(soup):
-              matches=set()
-              for row in soup.select('tr'):
-                  cells=row.find_all('td',recursive=False)
-                  if not cells: continue
-                  # Currency labels may appear twice for desktop and mobile.
-                  labels=' '.join(c.get_text(' ',strip=True) for c in cells[:2])
-                  if not re.search(r'(?<![A-Za-z])USD(?![A-Za-z])',labels,re.I): continue
-                  spots=row.select('td.rate-content-sight')
-                  if len(spots)==2 or len(spots)==4:
-                      values=[float(c.get_text(strip=True).replace(',','')) for c in spots]
-                      if len(values)==4 and values[:2]!=values[2:]:
-                          raise ValueError('Conflicting desktop/mobile USD spot rates')
-                      matches.add(tuple(values[:2]))
-                  else:
-                      raise ValueError('Unexpected USD spot columns: '+str(len(spots)))
-              if len(matches)!=1:
-                  raise ValueError('USD spot quote missing or conflicting: '+str(len(matches)))
-              buy,sell=next(iter(matches))
+          URL='https://rate.bot.com.tw/xrt/fltxt/0/day'
+          PAGE='https://rate.bot.com.tw/xrt?Lang=zh-TW'
+          def fetch(url):
+              req=urllib.request.Request(url,headers={'User-Agent':'Fund-Watch/1.0','Accept-Language':'zh-TW'})
+              with urllib.request.urlopen(req,timeout=30) as res:
+                  return res.read(2_000_000)
+          def parse_usd(raw):
+              lines=raw.decode('utf-8-sig').splitlines()
+              header=lines[0].split()
+              if header[:4]!=['Currency','Rate','Cash','Spot'] or header.count('Spot')!=2:
+                  raise ValueError('Unexpected BOT text header')
+              rows=[line.split() for line in lines[1:] if line.split() and line.split()[0]=='USD']
+              if len(rows)!=1: raise ValueError('Expected exactly one USD row')
+              row=rows[0]
+              if len(row)!=len(header) or row[1]!='Buying' or row[header.index('Rate',2)]!='Selling':
+                  raise ValueError('Unexpected USD columns')
+              buy,sell=(float(row[i]) for i,x in enumerate(header) if x=='Spot')
               if not (math.isfinite(buy) and math.isfinite(sell) and 10<buy<=sell<100):
-                  raise ValueError('Invalid spot quote')
+                  raise ValueError('Invalid USD spot quote')
               return buy,sell
-          buy,sell=parse_usd(soup)
-          text=soup.get_text(' ',strip=True)
-          m=re.search(r'(?:牌價最新掛牌時間|Quoted Date)\s*[:：]?\s*(\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2})',text)
-          if not m: raise ValueError('Quote timestamp missing; previous data preserved')
-          dt=datetime.datetime.strptime(m.group(1),'%Y/%m/%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Taipei'))
-          if dt>datetime.datetime.now(ZoneInfo('Asia/Taipei'))+datetime.timedelta(minutes=5): raise ValueError('Invalid timestamp')
-          stamp=dt.strftime('%Y-%m-%d %H:%M')
-          db=firestore.Client(project='fund-watch-b09d6')
-          ref=db.collection('settings').document('usdTwd')
-          @firestore.transactional
-          def save(tx):
-              prev=ref.get(transaction=tx).to_dict() or {}
-              if stamp < (prev.get('quotedAt') or ''): raise ValueError('Older quote; previous data preserved')
-              tx.set(ref,{'buy':buy,'sell':sell,'quotedAt':stamp,'source':url,'fetchedAt':firestore.SERVER_TIMESTAMP},merge=True)
-          save(db.transaction())
-          print('BOT USD spot rate saved:',stamp,buy,sell)
+          def main():
+              buy,sell=parse_usd(fetch(URL))
+              print('BOT text USD spot parsed:',buy,sell)
+              stamp='未提供（請參考同步時間）'
+              try:
+                  from bs4 import BeautifulSoup
+                  soup=BeautifulSoup(fetch(PAGE),'html.parser')
+                  m=re.search(r'牌價最新掛牌時間\s*[:：]?\s*(\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2})',soup.get_text(' ',strip=True))
+                  pairs=set()
+                  for row in soup.select('tr'):
+                      text=row.get_text(' ',strip=True)
+                      if not re.search(r'\bUSD\b',text): continue
+                      cells=row.find_all('td',recursive=False)
+                      nums=[float(c.get_text(strip=True)) for c in cells if re.fullmatch(r'\d+(?:\.\d+)?',c.get_text(strip=True))]
+                      if len(nums) in (4,8) and (len(nums)==4 or nums[:4]==nums[4:]): pairs.add(tuple(nums[2:4]))
+                  if m and pairs=={(buy,sell)}:
+                      dt=datetime.datetime.strptime(m.group(1),'%Y/%m/%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Taipei'))
+                      if dt<=datetime.datetime.now(ZoneInfo('Asia/Taipei'))+datetime.timedelta(minutes=5): stamp=dt.strftime('%Y-%m-%d %H:%M')
+              except Exception as exc:
+                  print('Quote timestamp unavailable:',type(exc).__name__)
+              from google.cloud import firestore
+              db=firestore.Client(project='fund-watch-b09d6')
+              ref=db.collection('settings').document('usdTwd')
+              @firestore.transactional
+              def save(tx):
+                  prev=ref.get(transaction=tx).to_dict() or {}
+                  old=prev.get('quotedAt') or ''
+                  if re.match(r'^\d{4}-',stamp) and re.match(r'^\d{4}-',old) and stamp<old:
+                      raise ValueError('Older quote; previous data preserved')
+                  tx.set(ref,{'buy':buy,'sell':sell,'quotedAt':stamp,'source':URL,'fetchedAt':firestore.SERVER_TIMESTAMP},merge=True)
+              save(db.transaction())
+              print('BOT USD spot rate saved:',stamp,buy,sell)
+          if __name__=='__main__': main()
           PYCODE
